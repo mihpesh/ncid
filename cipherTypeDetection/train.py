@@ -61,8 +61,16 @@ def train_torch(model, args, train_ds, feature_engineering):
         print("WARNING: Using CPU for training!")
     model.to(device)
 
+#    optimizer = optim.Adam(
+#        model.parameters(),
+#        lr=config.learning_rate,
+#        betas=(config.beta_1, config.beta_2),
+#        eps=config.epsilon,
+#        amsgrad=config.amsgrad
+#    )
+
     optimizer = optim.Adam(
-        model.parameters(),
+        filter (lambda p: p.requires_grad, model.parameters()),
         lr=config.learning_rate,
         betas=(config.beta_1, config.beta_2),
         eps=config.epsilon,
@@ -294,8 +302,51 @@ def create_model(architecture, extend_model, output_layer_size, max_train_len):
     input_layer_size = 724 
     hidden_layer_size = int(2 * (input_layer_size / 3) + output_layer_size)
 
-    # Create a model based on an existing one for further trainings
-    if extend_model is not None:
+    # Transfer Learning functionality
+  # Rebuilds model  with updated last layer and transfered mactching weights
+    if extend_model is not None and isinstance(extend_model, str) and extend_model.endswith(".pth"):
+        ckpt = torch.load(extend_model, map_location="cpu")
+        ckpt_state = ckpt['model_state_dict']
+
+        if architecture == "FFNN":
+            model = FFNN(input_size=ckpt['input_size'],
+                         hidden_size=ckpt['hidden_size'],
+                         output_size=output_layer_size,
+                         num_hidden_layers=ckpt.get('num_hidden_layers', 1))
+        else:  # LSTM
+            model = LSTM(vocab_size=ckpt['vocab_size'],
+                         embed_dim=ckpt['embed_dim'],
+                         hidden_size=ckpt['hidden_size'],
+                         output_size=output_layer_size,
+                         num_layers=ckpt.get('num_layers', 1),
+                         dropout=ckpt.get('dropout', 0.0))
+  
+  # copy identical weights, skip mismached layers
+        model_state = model.state_dict()
+        copied_keys = set()
+        for k, v in ckpt_state.items():
+            if k in model_state:
+             if model_state[k].shape == v.shape:
+                 model_state[k] = v
+                 copied_keys.add(k)
+             elif "weight" in k and len(v.shape) == 2 and model_state[k].shape[1] == v.shape[1]:
+                    # Partial Load for the Output-Weights (56 out of 63)
+                    min_rows = min(model_state[k].shape[0], v.shape[0])
+                    model_state[k][:min_rows, :] = v[:min_rows, :]
+                    print(f"Smart Load: Copied {min_rows} known classes for {k}")
+             elif "bias" in k and len(v.shape) == 1:
+                    # Partial Load for Output-Bias
+                    min_elems = min(model_state[k].shape[0], v.shape[0])
+                    model_state[k][:min_elems] = v[:min_elems]
+                    print(f"Smart Load: Copied {min_elems} known biases for {k}")
+        model.load_state_dict(model_state)
+        # small metadata so the main() can inspect which keys were copied
+        model._copied_state_keys = copied_keys
+        model._loaded_from_checkpoint = extend_model
+        return model
+
+ # Create a model based on an existing one for further trainings
+    if extend_model is not None and not isinstance(extend_model, str):
         # remove the last layer
         model = tf.keras.Sequential()
         for layer in extend_model.layers[:-1]:
@@ -513,6 +564,8 @@ def parse_arguments():
                              )
     parser.add_argument('--extend_model', default=None, type=str,
                         help='Load a trained model from a file and use it as basis for the new training.')
+    parser.add_argument('--freeze_base', action='store_true',
+                        help='Freeze base layers from  PyTorch checkpoint.')
 
     return parser.parse_args()
     
@@ -1290,14 +1343,14 @@ def main():
         sys.exit(1)
 
 
-    if extend_model is not None:
-        if architecture not in ('CNN'):
-            print('ERROR: Models with the architecture %s can not be extended!' % architecture,
-                  file=sys.stderr)
-            sys.exit(1)
-        if len(os.path.splitext(extend_model)) != 2 or os.path.splitext(extend_model)[1] != '.h5':
-            print('ERROR: The extended model name must have the ".h5" extension!', file=sys.stderr)
-            sys.exit(1)
+    # if extend_model is not None:
+    #     if architecture not in ('CNN'):
+    #         print('ERROR: Models with the architecture %s can not be extended!' % architecture,
+    #               file=sys.stderr)
+    #         sys.exit(1)
+    #     if len(os.path.splitext(extend_model)) != 2 or os.path.splitext(extend_model)[1] != '.h5':
+    #         print('ERROR: The extended model name must have the ".h5" extension!', file=sys.stderr)
+    #         sys.exit(1)
 
     if architecture == "SVM-Rotor" and cipher_types[0] != "rotor":
         print(f"When training rotor-only model, the argument `ciphers` "
@@ -1332,6 +1385,15 @@ def main():
     # Create a model and allow for distributed training on multi-GPU machines
     model, strategy = create_model_with_distribution_strategy(
     architecture, backend, extend_model, output_layer_size=output_layer_size, max_train_len=args.max_train_len)
+
+     #  freeze all parameters that were copied  (leave final layer trainable)
+    if backend == Backend.PYTORCH and args.freeze_base and extend_model is not None:
+        ckpt = torch.load(extend_model, map_location='cpu') # map location cpu?
+        ckpt_state = ckpt['model_state_dict']
+        model_state = model.state_dict()
+        matched = set(k for k, v in ckpt_state.items() if k in model_state and model_state[k].shape == v.shape)
+        for name, param in model.named_parameters():
+            param.requires_grad = name not in matched
 
     
     if backend == Backend.KERAS or backend == Backend.SCIKIT:
