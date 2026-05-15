@@ -339,6 +339,16 @@ def create_model(architecture, extend_model, output_layer_size, max_train_len):
                     min_elems = min(model_state[k].shape[0], v.shape[0])
                     model_state[k][:min_elems] = v[:min_elems]
                     print(f"Smart Load: Copied {min_elems} known biases for {k}")
+    #Freeze Base functionality
+        if '--freeze_base' in sys.argv: 
+                print(" Freezing Base layers...")
+                head_layer_names = list(model_state.keys())[-2:] #die 2 nicht festlegen 
+                
+                for name, param in model.named_parameters():
+                    if name not in head_layer_names:
+                        param.requires_grad = False  #freeze base layers
+                    else:
+                        param.requires_grad = True   # leave head trainable    
         model.load_state_dict(model_state)
         # small metadata so the main() can inspect which keys were copied
         model._copied_state_keys = copied_keys
