@@ -210,3 +210,59 @@ class Backend(Enum):
     PYTORCH = 1
     SCIKIT = 2
 
+# TRANSFER LEARNING CASES - Test Run
+# Format: case_name -> {layer_pattern: (learning_rate, freeze)}
+
+TRANSFER_LEARNING_CASES = {
+    'case_1_frozen_base': {
+        'description': 'Frozen features, train only output head',
+        'layers': {
+            'features.*': (0.0, True),          # Freeze
+            'classifier': (5e-4, False),        # Trainable 
+        },
+        'gradient_accumulation': 1,
+        'warmup_epochs': 0,
+    },
+    
+    'case_2_finetune_features': {
+        'description': 'Discriminative LR: features 10x slower than head',
+        'layers': {
+            'features.*': (5e-5, False),        # Sehr langsam
+            'classifier': (5e-4, False),        # Normal
+        },
+        'gradient_accumulation': 2,
+        'warmup_epochs': 1,
+    },
+    
+    'case_3_progressive_unfreezing': {
+        'description': 'Layer-by-layer unfreezing: deep layers slow, shallow fast',
+        'layers': {
+            'features.0.*|features.1.*': (0.0, True),      # frozen
+            'features.2.*|features.3.*': (5e-5, False),    # Slow
+            'features.4.*': (5e-4, False),                 # Normal
+            'classifier': (1e-3, False),                   # Fast
+        },
+        'gradient_accumulation': 2,
+        'warmup_epochs': 2,
+    },
+    
+    'case_4_minimal_output_only': {
+        'description': 'Extreme: only output layer trainable',
+        'layers': {
+            'features.*': (0.0, True),
+            'classifier': (1e-3, False),
+        },
+        'gradient_accumulation': 1,
+        'warmup_epochs': 0,
+    },
+    
+    'case_5_balanced_default': {
+        'description': 'Balanced for large datasets',
+        'layers': {
+            'features.*': (5e-5, False),
+            'classifier': (5e-4, False),
+        },
+        'gradient_accumulation': 2,
+        'warmup_epochs': 1,
+    },
+}

@@ -54,28 +54,97 @@ tf.debugging.set_log_device_placement(enabled=False)
 print = functools.partial(print, flush=True)
 for device in tf.config.list_physical_devices('GPU'):
     tf.config.experimental.set_memory_growth(device, True)
-      
-def train_torch(model, args, train_ds, feature_engineering):
-    device = get_pytorch_device()
-    if device.type == "cpu":
-        print("WARNING: Using CPU for training!")
-    model.to(device)
 
-#    optimizer = optim.Adam(
-#        model.parameters(),
-#        lr=config.learning_rate,
-#        betas=(config.beta_1, config.beta_2),
-#        eps=config.epsilon,
-#        amsgrad=config.amsgrad
-#    )
-
+#---------------------------------------------------------------------------------------------
+# Create Optimizer
+def create_optimizer_with_layer_specific_lr(model, case_config):
+    """
+    Create Optimizer with Layer-specific Learning Rates.
+    
+    Args:
+        model: PyTorch Modell
+        case_config: Dict mit 'layers': {pattern: (lr, freeze)}
+    
+    Returns:
+        optimizer, accumulation_steps, warmup_epochs
+    """
+    import re
+    
+    param_groups = []
+    processed_params = set()
+    
+    # Create cases based on Layer-Pattern
+    for pattern, (lr, freeze) in case_config['layers'].items():
+        group_params = []
+        
+        for name, param in model.named_parameters():
+            if name in processed_params or not param.requires_grad:
+                continue
+            
+            # Regex matching
+            if re.match(pattern, name):
+                group_params.append(param)
+                processed_params.add(name)
+                
+                # Freeze when configured
+                if freeze:
+                    param.requires_grad = False
+        
+        if group_params:
+            param_groups.append({
+                'params': group_params,
+                'lr': lr,
+                'weight_decay': 1e-5,
+            })
+            frozen_str = " [FROZEN]" if freeze else ""
+            print(f"  {pattern}: {len(group_params)} params, LR={lr:.0e}{frozen_str}")
+    
+    # remaining parameters
+    remaining = [p for n, p in model.named_parameters() 
+                if n not in processed_params and p.requires_grad]
+    if remaining:
+        param_groups.append({
+            'params': remaining,
+            'lr': config.learning_rate,
+            'weight_decay': 1e-5,
+        })
+        print(f"  [remaining]: {len(remaining)} params, LR={config.learning_rate:.0e}")
+    
     optimizer = optim.Adam(
-        filter (lambda p: p.requires_grad, model.parameters()),
-        lr=config.learning_rate,
+        param_groups,
         betas=(config.beta_1, config.beta_2),
         eps=config.epsilon,
         amsgrad=config.amsgrad
     )
+    
+    return optimizer, case_config.get('gradient_accumulation', 1), case_config.get('warmup_epochs', 0)
+   
+def train_torch(model, args, train_ds, feature_engineering):
+    device = util.utils.get_pytorch_device()
+    if device.type == "cpu":
+        print("WARNING: Using CPU for training!")
+    model.to(device)
+
+    # Create optimizer with transfer learning case
+    case_config = config.TRANSFER_LEARNING_CASES.get(args.transfer_case)
+    if case_config:
+        print(f"\n Using transfer learning case: {args.transfer_case}")
+        print(f"   {case_config['description']}")
+        optimizer, accumulation_steps, warmup_epochs = create_optimizer_with_layer_specific_lr(model, case_config)
+    else:
+        #  Fallback when no TL Case is specified, previous optimizer stays
+        print(f" No transfer case specified, using default optimizer")
+        optimizer = optim.Adam(
+            filter(lambda p: p.requires_grad, model.parameters()),
+            lr=config.learning_rate,
+            betas=(config.beta_1, config.beta_2),
+            eps=config.epsilon,
+            amsgrad=config.amsgrad
+        )
+        accumulation_steps = 1
+        warmup_epochs = 0
+
+
     criterion = nn.CrossEntropyLoss()
     model.train()
 
@@ -685,7 +754,7 @@ def load_rotor_ciphertext_datasets_from_disk(args, batch_size):
 
     # Return empty lists and parameters if no requested ciphers were found on disk
     if len(train_rotor_ciphertext_paths) == 0 or len(test_rotor_cipherext_paths) == 0:
-        empty_params = RotorCiphertextsDatasetParameters(config.ROTOR_CIPHER_TYPES, 
+        empty_params = cipherTypeDetection.cipherStatisticsDataset.RotorCiphertextsDatasetParameters(config.ROTOR_CIPHER_TYPES, 
                                                          0,
                                                          args.dataset_workers, 
                                                          args.min_train_len, 
@@ -696,13 +765,13 @@ def load_rotor_ciphertext_datasets_from_disk(args, batch_size):
     # Create dataset parameters, which will be used for creating a `CipherStatisticsDataset`.
     # This class will provide an iterator in `train_model` to convert the plaintext files
     # (applying the provided options) into statistics (features) used for training.
-    train_rotor_ciphertexts_parameters = RotorCiphertextsDatasetParameters(config.ROTOR_CIPHER_TYPES, 
+    train_rotor_ciphertexts_parameters = cipherTypeDetection.cipherStatisticsDataset.RotorCiphertextsDatasetParameters(config.ROTOR_CIPHER_TYPES, 
                                                             batch_size,
                                                             args.dataset_workers, 
                                                             args.min_train_len, 
                                                             args.max_train_len,
                                                             generate_evalutation_data=False)
-    test_rotor_ciphertexts_parameters = RotorCiphertextsDatasetParameters(config.ROTOR_CIPHER_TYPES,
+    test_rotor_ciphertexts_parameters = cipherTypeDetection.cipherStatisticsDataset.RotorCiphertextsDatasetParameters(config.ROTOR_CIPHER_TYPES,
                                                             batch_size,
                                                             args.dataset_workers, 
                                                             args.min_test_len, 
@@ -759,10 +828,10 @@ def load_plaintext_datasets_from_disk(args, requested_cipher_types, batch_size):
     # Create dataset parameters, which will be used for creating a `CipherStatisticsDataset`.
     # This class will provide an iterator in `train_model` to convert the plaintext files
     # (applying the provided options) into statistics (features) used for training.
-    train_plaintext_parameters = PlaintextPathsDatasetParameters(cipher_types, batch_size, 
+    train_plaintext_parameters = cipherTypeDetection.cipherStatisticsDataset.PlaintextPathsDatasetParameters(cipher_types, batch_size, 
                                                 args.min_train_len, args.max_train_len,
                                                 args.keep_unknown_symbols, args.dataset_workers)
-    test_plaintext_parameters = PlaintextPathsDatasetParameters(cipher_types, batch_size,     
+    test_plaintext_parameters = cipherTypeDetection.cipherStatisticsDataset.PlaintextPathsDatasetParameters(cipher_types, batch_size,     
                                                args.min_test_len, args.max_test_len,
                                                args.keep_unknown_symbols, args.dataset_workers)
     
@@ -836,8 +905,8 @@ def load_datasets_from_disk(args, requested_cipher_types):
 
     # Convert the training and testing ciphertexts and plaintexts, as well as 
     # their parameters into `CipherStatisticsDataset`s.
-    train_ds = CipherStatisticsDataset(train_plaintexts, train_plaintext_parameters, train_rotor_ciphertext_paths, train_rotor_ciphertexts_parameters)
-    test_ds = CipherStatisticsDataset(test_plaintexts, test_plaintext_parameters, test_rotor_ciphertext_paths, test_rotor_ciphertexts_parameters)
+    train_ds = cipherTypeDetection.cipherStatisticsDataset.CipherStatisticsDataset(train_plaintexts, train_plaintext_parameters, train_rotor_ciphertext_paths, train_rotor_ciphertexts_parameters)
+    test_ds = cipherTypeDetection.cipherStatisticsDataset.CipherStatisticsDataset(test_plaintexts, test_plaintext_parameters, test_rotor_ciphertext_paths, test_rotor_ciphertexts_parameters)
 
     if train_ds.key_lengths_count > 0 and args.train_dataset_size % train_ds.key_lengths_count != 0:
         print("WARNING: the --train_dataset_size parameter must be dividable by the amount of --ciphers  and the length configured "
